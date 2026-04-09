@@ -1,0 +1,165 @@
+name: Security Scan, Build, and Deploy
+
+# Trigger rules:
+# - push: full pipeline (scan + build + push image)
+# - pull_request: security/quality checks only (no image push)
+# - workflow_dispatch: manual run from Actions tab
+on:
+  push:
+    branches: ["main", "master"]
+  pull_request:
+    branches: ["main", "master"]
+  workflow_dispatch:
+
+# Least-privilege defaults for all jobs.
+permissions:
+  contents: read
+  security-events: write
+  packages: write
+
+# Cancel older runs on the same branch if a new commit arrives.
+# This avoids wasting CI minutes and ensures latest commit wins.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  # ---------------------------
+  # 1) GitHub CodeQL security scan
+  # ---------------------------
+  codeql:
+    name: CodeQL Analysis
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: read
+      security-events: write
+    strategy:
+      fail-fast: false
+      matrix:
+        # For this repo, React app => JS/TS analysis is enough.
+        language: ["javascript-typescript"]
+    steps:
+      # Required so scanners can read your source code.
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      # Downloads and prepares CodeQL database + query packs.
+      - name: Initialize CodeQL
+        uses: github/codeql-action/init@v3
+        with:
+          languages: ${{ matrix.language }}
+
+      # Attempts to build automatically (needed for many languages).
+      # For JS/TS it is typically straightforward.
+      - name: Autobuild
+        uses: github/codeql-action/autobuild@v3
+
+      # Runs CodeQL queries and uploads SARIF results to GitHub Security tab.
+      - name: Analyze
+        uses: github/codeql-action/analyze@v3
+
+  # ---------------------------
+  # 2) SonarQube quality + security scan
+  # ---------------------------
+  sonarqube:
+    name: SonarQube Scan
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          # SonarQube uses git history for blame/new-code metrics.
+          fetch-depth: 0
+
+      # Pin Node version so builds are deterministic in CI.
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+
+      # npm ci is reproducible and faster for CI than npm install.
+      - name: Install dependencies
+        run: npm ci
+
+      # Build step catches compile-time issues before containerization.
+      - name: Build app
+        run: npm run build
+
+      # SonarQube requires:
+      # - SONAR_TOKEN: auth token
+      # - SONAR_HOST_URL: server URL
+      # - SONAR_PROJECT_KEY: unique project key
+      - name: SonarQube scan
+        uses: SonarSource/sonarqube-scan-action@v5
+        env:
+          SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+          SONAR_HOST_URL: ${{ secrets.SONAR_HOST_URL }}
+        with:
+          args: >
+            -Dsonar.projectKey=${{ secrets.SONAR_PROJECT_KEY }}
+            -Dsonar.sources=src
+            # Keep/remove this line based on whether coverage/lcov.info exists.
+            -Dsonar.javascript.lcov.reportPaths=coverage/lcov.info
+
+  # ---------------------------
+  # 3) Build and push container image
+  # ---------------------------
+  build-and-push:
+    name: Build and Push Container
+    runs-on: ubuntu-latest
+    # Enforce "quality gate first, delivery second".
+    needs: [codeql, sonarqube]
+    # Avoid publishing images for PRs from forks/branches.
+    if: github.event_name == 'push'
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      # QEMU enables cross-architecture emulation during builds.
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@v3
+
+      # Buildx provides modern builder features and cache support.
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      # Registry auth:
+      # - Defaults to GHCR (ghcr.io)
+      # - Can be overridden with repository variables/secrets
+      - name: Log in to container registry
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ vars.CONTAINER_REGISTRY || 'ghcr.io' }}
+          username: ${{ secrets.REGISTRY_USERNAME || github.actor }}
+          password: ${{ secrets.REGISTRY_PASSWORD || secrets.GITHUB_TOKEN }}
+
+      # Generate consistent OCI labels + version tags automatically.
+      - name: Generate image metadata
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ vars.CONTAINER_IMAGE || format('{0}/{1}', vars.CONTAINER_REGISTRY || 'ghcr.io', github.repository) }}
+          tags: |
+            # Example: main, feature-x
+            type=ref,event=branch
+            # Example: sha-abc1234
+            type=sha
+            # latest tag only on default branch
+            type=raw,value=latest,enable={{is_default_branch}}
+
+      # Build from Dockerfile and push final image to the registry.
+      - name: Build and push image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ./Dockerfile
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
