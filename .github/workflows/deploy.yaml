@@ -99,10 +99,11 @@ jobs:
           SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
           SONAR_HOST_URL: ${{ secrets.SONAR_HOST_URL }}
         with:
+          # If you do not generate coverage/lcov.info in CI, remove the
+          # sonar.javascript.lcov.reportPaths argument below.
           args: >
             -Dsonar.projectKey=${{ secrets.SONAR_PROJECT_KEY }}
             -Dsonar.sources=src
-            # Keep/remove this line based on whether coverage/lcov.info exists.
             -Dsonar.javascript.lcov.reportPaths=coverage/lcov.info
 
   # ---------------------------
