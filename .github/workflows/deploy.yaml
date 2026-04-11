@@ -89,12 +89,25 @@ jobs:
       - name: Build app
         run: npm run build
 
-      # SonarQube requires:
+      # SonarCloud requires:
       # - SONAR_TOKEN: auth token
       # - SONAR_HOST_URL: server URL
       # - SONAR_PROJECT_KEY: unique project key
+      # - SONAR_ORGANIZATION: your SonarCloud organization key
+      - name: Validate Sonar configuration
+        env:
+          SONAR_HOST_URL: ${{ secrets.SONAR_HOST_URL }}
+          SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+          SONAR_PROJECT_KEY: ${{ secrets.SONAR_PROJECT_KEY }}
+          SONAR_ORGANIZATION: ${{ vars.SONAR_ORGANIZATION || secrets.SONAR_ORGANIZATION }}
+        run: |
+          test -n "$SONAR_HOST_URL" || (echo "Missing SONAR_HOST_URL secret" && exit 1)
+          test -n "$SONAR_TOKEN" || (echo "Missing SONAR_TOKEN secret" && exit 1)
+          test -n "$SONAR_PROJECT_KEY" || (echo "Missing SONAR_PROJECT_KEY secret" && exit 1)
+          test -n "$SONAR_ORGANIZATION" || (echo "Missing SONAR_ORGANIZATION (repo variable or secret)" && exit 1)
+
       - name: SonarQube scan
-        uses: SonarSource/sonarqube-scan-action@v5
+        uses: SonarSource/sonarqube-scan-action@fd88b7d7ccbaefd23d8f36f73b59db7a3d246602
         env:
           SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
           SONAR_HOST_URL: ${{ secrets.SONAR_HOST_URL }}
@@ -103,6 +116,7 @@ jobs:
           # sonar.javascript.lcov.reportPaths argument below.
           args: >
             -Dsonar.projectKey=${{ secrets.SONAR_PROJECT_KEY }}
+            -Dsonar.organization=${{ vars.SONAR_ORGANIZATION || secrets.SONAR_ORGANIZATION }}
             -Dsonar.sources=src
             -Dsonar.javascript.lcov.reportPaths=coverage/lcov.info
 
@@ -142,17 +156,16 @@ jobs:
           password: ${{ secrets.REGISTRY_PASSWORD || secrets.GITHUB_TOKEN }}
 
       # Generate consistent OCI labels + version tags automatically.
+      # Tag rules: branch name, commit sha, and "latest" on the default branch only.
+      # Do not put YAML-style # comments inside the tags block; each line is a rule.
       - name: Generate image metadata
         id: meta
         uses: docker/metadata-action@v5
         with:
           images: ${{ vars.CONTAINER_IMAGE || format('{0}/{1}', vars.CONTAINER_REGISTRY || 'ghcr.io', github.repository) }}
           tags: |
-            # Example: main, feature-x
             type=ref,event=branch
-            # Example: sha-abc1234
             type=sha
-            # latest tag only on default branch
             type=raw,value=latest,enable={{is_default_branch}}
 
       # Build from Dockerfile and push final image to the registry.
